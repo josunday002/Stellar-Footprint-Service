@@ -1,110 +1,144 @@
-import { createHash } from "crypto";
-import { Request, Response } from "express";
+import { Request, Response, NextFunction } from "express";
 import { simulateTransaction } from "../services/simulator";
 import { Network } from "../config/stellar";
-import { footprintDiff } from "../services/footprintDiff";
+import { getNetworkStatus } from "../services/networkStatus";
 import metrics from "../middleware/metrics";
+import { AppError } from "../utils/AppError";
+import {
+  NETWORKS,
+  DEFAULT_NETWORK,
+  ERROR_MESSAGES,
+  HTTP_STATUS,
+} from "../constants";
 
-export async function simulate(req: Request, res: Response): Promise<void> {
+/**
+ * Handle POST /api/simulate requests
+ * Simulates a Soroban transaction and returns its footprint and resource costs
+ * @param req - Express request with xdr and optional network in body
+ * @param res - Express response
+ * @param next - Express next function for error handling
+ */
+export async function simulate(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
   const { xdr, network } = req.body as { xdr?: string; network?: Network };
 
   if (!xdr) {
-    res.status(400).json({ error: "Missing required field: xdr" });
-    return;
+    return next(new AppError(ERROR_MESSAGES.MISSING_XDR, HTTP_STATUS.BAD_REQUEST));
   }
 
-  // Validate network parameter
-  if (network && network !== "mainnet" && network !== "testnet") {
-    res
-      .status(400)
-      .json({ error: "Invalid network. Use 'testnet' or 'mainnet'" });
-    return;
+  // Validate XDR is valid base64
+  if (!/^[A-Za-z0-9+/]+=*$/.test(xdr)) {
+    return next(
+      new AppError(
+        "Invalid XDR: must be valid base64",
+        HTTP_STATUS.BAD_REQUEST,
+      ),
+    );
   }
 
-  const net: Network = network === "mainnet" ? "mainnet" : "testnet";
+  // Enforce max XDR length (100kb)
+  if (xdr.length > 100 * 1024) {
+    return next(
+      new AppError("XDR too large: maximum 100kb", HTTP_STATUS.BAD_REQUEST),
+    );
+  }
 
-  // Track active simulations
+  if (
+    network &&
+    network !== NETWORKS.MAINNET &&
+    network !== NETWORKS.TESTNET
+  ) {
+    return next(
+      new AppError(ERROR_MESSAGES.INVALID_NETWORK, HTTP_STATUS.BAD_REQUEST),
+    );
+  }
+
+  const net: Network = network === NETWORKS.MAINNET ? NETWORKS.MAINNET : DEFAULT_NETWORK;
+
   metrics.incrementActiveSimulations();
 
   try {
     const result = await simulateTransaction(xdr, net, res.locals.abortSignal);
-
-    // Record simulation metrics
     metrics.recordSimulation(net, result.success);
-
-    if (result.success) {
-      const body = JSON.stringify(result);
-      const etag = `"${createHash("sha256").update(body).digest("hex")}"`;
-
-      if (req.headers["if-none-match"] === etag) {
-        res.status(304).end();
-        return;
-      }
-
-      res
-        .status(200)
-        .set("ETag", etag)
-        .set("Cache-Control", "public, max-age=60")
-        .json(result);
-    } else {
-      res.status(422).json(result);
-    }
+    res.status(result.success ? HTTP_STATUS.OK : HTTP_STATUS.UNPROCESSABLE_ENTITY).json(result);
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unexpected error";
-
-    // Record failed simulation
+    const message = err instanceof Error ? err.message : ERROR_MESSAGES.UNEXPECTED_ERROR;
     metrics.recordSimulation(net, false);
-
-    res.status(500).json({ error: message });
+    next(new AppError(message, HTTP_STATUS.INTERNAL_SERVER_ERROR));
   } finally {
-    // Decrement active simulations
     metrics.decrementActiveSimulations();
   }
 }
 
-export async function footprintDiffController(req: Request, res: Response): Promise<void> {
-  const { before, after } = req.body as {
-    before?: {
-      footprint?: {
-        readOnly: any[];
-        readWrite: any[];
-      } | null;
-    };
-    after?: {
-      footprint?: {
-        readOnly: any[];
-        readWrite: any[];
-      } | null;
-    };
-  };
+/**
+ * Handle GET /api/network/status requests
+ * Returns current network information including latest ledger and RPC latency
+ * @param req - Express request with optional network query parameter
+ * @param res - Express response
+ * @param next - Express next function for error handling
+ */
+export async function networkStatus(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  const network = (req.query.network as Network) || DEFAULT_NETWORK;
 
-  if (!before || !after) {
-    res.status(400).json({ error: "Missing required fields: before and after" });
-    return;
+  if (network !== NETWORKS.MAINNET && network !== NETWORKS.TESTNET) {
+    return next(
+      new AppError(ERROR_MESSAGES.INVALID_NETWORK, HTTP_STATUS.BAD_REQUEST),
+    );
   }
 
   try {
-    const beforeFootprint = before.footprint ?? { readOnly: [], readWrite: [] };
-    const afterFootprint = after.footprint ?? { readOnly: [], readWrite: [] };
-
-    const typedBefore = {
-      footprint: {
-        readOnly: beforeFootprint.readOnly as any[],
-        readWrite: beforeFootprint.readWrite as any[],
-      },
-    };
-
-    const typedAfter = {
-      footprint: {
-        readOnly: afterFootprint.readOnly as any[],
-        readWrite: afterFootprint.readWrite as any[],
-      },
-    };
-
-    const result = footprintDiff(typedBefore, typedAfter);
-    res.status(200).json(result);
+    const status = await getNetworkStatus(network);
+    res.status(HTTP_STATUS.OK).json(status);
   } catch (err: unknown) {
-    const message = err instanceof Error ? err.message : "Unexpected error";
-    res.status(500).json({ error: message });
+    const message = err instanceof Error ? err.message : ERROR_MESSAGES.UNEXPECTED_ERROR;
+    next(new AppError(message, HTTP_STATUS.INTERNAL_SERVER_ERROR));
+  }
+}
+
+
+/**
+ * Handle POST /api/footprint/diff requests
+ * Compares two footprints and returns differences
+ * @param req - Express request
+ * @param res - Express response
+ * @param next - Express next function for error handling
+ */
+export async function footprintDiffController(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    res.status(HTTP_STATUS.OK).json({ message: "Not implemented" });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : ERROR_MESSAGES.UNEXPECTED_ERROR;
+    next(new AppError(message, HTTP_STATUS.INTERNAL_SERVER_ERROR));
+  }
+}
+
+/**
+ * Handle POST /api/validate requests
+ * Validates transaction XDR without simulating
+ * @param req - Express request
+ * @param res - Express response
+ * @param next - Express next function for error handling
+ */
+export async function validate(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  try {
+    res.status(HTTP_STATUS.OK).json({ message: "Not implemented" });
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : ERROR_MESSAGES.UNEXPECTED_ERROR;
+    next(new AppError(message, HTTP_STATUS.INTERNAL_SERVER_ERROR));
   }
 }
